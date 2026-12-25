@@ -149,12 +149,51 @@ function resolvePermissionRejection(ctx, req, hasPeerArg, peer) {
 
 // ── 插件 ─────────────────────────────────────────────────────────────────
 
+// DSH 0.1.7+ 的 schemastery .volatile() 字段经 resolveConfig 后以引用对象传入
+// apply(ctx, config)：JSON 序列化是 {}，真实值要经 .get() 读取（cosmokit
+// volatile 协议）。不拆引用会把最终配置（profile patch 的端口/token/root）当
+// 成空对象 → normalizeConfig 回落 DEFAULTS（0.0.0.0:19087、空 token），导致
+// 首次 reconcile 绑默认端口 + 用空 token 触发生成并回写 settings，覆盖显式
+// 配置的 token（每次重启都换 token）。
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+function isVolatileRef(value) {
+  try {
+    return value !== null && typeof value === 'object' && VOLATILE_WRITE in value && typeof value.get === 'function'
+  } catch {
+    return false
+  }
+}
+
+function unrefConfigValue(value) {
+  return isVolatileRef(value) ? value.get() : value
+}
+
+// 只收与 DEFAULTS 同类型的字段：拆引用后的最终配置与旧宿主明文配置都原样
+// 通过，毒化后的 {} 占位对象被丢弃（base 保留 DEFAULTS，等 settings 就绪）。
+function saneConfigValues(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [key, rawValue] of Object.entries(raw)) {
+    const def = engine.DEFAULTS[key]
+    if (def === undefined) continue
+    const value = unrefConfigValue(rawValue)
+    if (typeof value !== typeof def) continue
+    if (typeof value === 'number' && !Number.isFinite(value)) continue
+    out[key] = value
+  }
+  return out
+}
+
 module.exports = {
   name,
   inject,
   Config,
   version: engine.VERSION,
-  __internals: { settingsSchema, loadSchemaSync, resolveSchema, __seedSchema, API_PREFIX, SETTINGS_NS },
+  __internals: {
+    settingsSchema, loadSchemaSync, resolveSchema, __seedSchema, API_PREFIX, SETTINGS_NS,
+    isVolatileRef, unrefConfigValue, saneConfigValues,
+  },
 
   apply(ctx, config) {
     // 宿主可能过滤插件 logger 输出；console.error 走 stderr 保底可见（launchd 下进 err.log）
@@ -166,7 +205,8 @@ module.exports = {
     }
     const webServer = ctx.webServer
 
-    const base = engine.normalizeConfig({ ...engine.DEFAULTS, ...(config || {}) })
+    const initialConfig = saneConfigValues(config)
+    const base = engine.normalizeConfig({ ...engine.DEFAULTS, ...initialConfig })
     let liveSettings = {} // 0.1.7：settings 文档里的实时 volatile 值（事件驱动刷新）
     let memoryPatch = {} // settings 写回失败时的进程内兜底
     let tokenFileCache = null
@@ -216,6 +256,18 @@ module.exports = {
       }
     }
 
+    function readLiveSettingsHasNs() {
+      try {
+        if (!ctx.settings || typeof ctx.settings.describe !== 'function') return false
+        const d = ctx.settings.describe().find((x) => x.ns === SETTINGS_NS)
+        return Boolean(d && d.value && typeof d.value === 'object' && Object.keys(d.value).length > 0)
+      } catch {
+        return false
+      }
+    }
+
+    const configUsable = Object.keys(initialConfig).length > 0
+
     function effective() {
       return engine.normalizeConfig({ ...base, ...liveSettings, ...memoryPatch })
     }
@@ -252,17 +304,18 @@ module.exports = {
         cfg.token = fromFile
         return
       }
-      let token = engine.generateToken()
+      const token = engine.generateToken()
+      // 本进程内先记住生成值，避免 settings 更新回执（document-updated）到达前
+      // 下一次 reconcile 又看到空 token 再生成一个。
+      memoryPatch = { ...memoryPatch, token }
       if (ctx.settings && typeof ctx.settings.update === 'function') {
         try {
           await ctx.settings.update(SETTINGS_NS, { token })
         } catch (e) {
           logger.warn(`dsh-webdav-server: 令牌写入 settings 失败，退回文件: ${(e && e.message) || e}`)
-          memoryPatch.token = token
           writeTokenFile(token)
         }
       } else {
-        memoryPatch.token = token
         writeTokenFile(token)
       }
       cfg.token = token
@@ -307,6 +360,31 @@ module.exports = {
         token,
         username: 'dsh',
       }
+    }
+
+    let initialReconcileTimer = null
+    let reconcileRunning = null
+    let reconcilePending = false
+
+    /** 串行化 + 合并 reconcile：同一时刻只跑一次，期间到来多次请求只补跑一次最新配置。 */
+    function requestReconcile() {
+      if (reconcileRunning) {
+        reconcilePending = true
+        return reconcileRunning
+      }
+      reconcileRunning = (async () => {
+        try {
+          do {
+            reconcilePending = false
+            await reconcile()
+          } while (reconcilePending)
+        } catch (e) {
+          logger.error(`dsh-webdav-server: reconcile: ${(e && e.message) || e}`)
+        } finally {
+          reconcileRunning = null
+        }
+      })()
+      return reconcileRunning
     }
 
     /** 配置协调器：指纹变化才重建；enabled=false 或配置非法则停机。 */
@@ -360,6 +438,7 @@ module.exports = {
             (cfg.readOnly ? ' [read-only]' : ''),
         )
       } catch (e) {
+        state.fingerprint = '' // 清指纹让心跳下一跳重试重建
         state.error = engine.startErrorText(e)
         logger.error('dsh-webdav-server: ' + state.error)
       }
@@ -381,12 +460,24 @@ module.exports = {
           const off = ctx.on('settings/document-updated', (ns) => {
             if (ns !== SETTINGS_NS) return
             liveSettings = readLiveSettings()
-            reconcile().catch((e) => logger.error(`dsh-webdav-server: reconcile: ${(e && e.message) || e}`))
+            if (initialReconcileTimer) { clearTimeout(initialReconcileTimer); initialReconcileTimer = null }
+            requestReconcile()
           })
           return () => { try { off() } catch {} }
         }, 'dsh-webdav-server: settings watch')
       }
-      await reconcile()
+      // 拆引用后 config 即可信（DSH 0.3 的最终 profile 配置），首次 reconcile 直接
+      // 绑最终端口/token。只有 config 完全不可信（毒化占位对象且未拆出任何字段）
+      // 时，才等待 settings 文档就绪；1.5s 兜底避免没有 settings 服务的旧宿主卡住。
+      if (configUsable || readLiveSettingsHasNs()) {
+        await requestReconcile()
+      } else {
+        initialReconcileTimer = setTimeout(() => {
+          initialReconcileTimer = null
+          requestReconcile()
+        }, 1500)
+        if (initialReconcileTimer.unref) initialReconcileTimer.unref()
+      }
     })().catch((e) => logger.error(`dsh-webdav-server: init: ${(e && e.message) || e}`))
 
     // ── 同源 API：status / settings / token ─────────────────────────────
@@ -447,7 +538,7 @@ module.exports = {
               }
               if (req.method === 'POST' && rest === '/token') {
                 await setToken(engine.generateToken())
-                await reconcile()
+                await requestReconcile()
                 sendJson(res, 200, status())
                 return
               }
@@ -468,7 +559,7 @@ module.exports = {
                     logger.warn(`dsh-webdav-server: settings update 失败（仅本次进程生效）: ${(e && e.message) || e}`)
                   }
                 }
-                await reconcile()
+                await requestReconcile()
                 sendJson(res, 200, status())
                 return
               }
@@ -486,10 +577,11 @@ module.exports = {
     // ── 协调器心跳：兜住手改 settings.yaml / token 文件的外部变更 ────────
     ctx.effect(() => {
       const timer = setInterval(() => {
-        reconcile().catch((e) => logger.error(`dsh-webdav-server: reconcile: ${(e && e.message) || e}`))
+        requestReconcile()
       }, 3000)
       return () => {
         clearInterval(timer)
+        if (initialReconcileTimer) { clearTimeout(initialReconcileTimer); initialReconcileTimer = null }
         engine.closeServer(state.server).catch(() => {})
       }
     }, 'dsh-webdav-server: reconciler + listener')
