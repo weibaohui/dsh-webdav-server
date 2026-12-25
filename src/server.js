@@ -167,12 +167,13 @@ function lanIPv4() {
  * （man mount_webdav 原文），LOCK/UNLOCK 必须在，写挂载才成立。
  */
 async function createWebdavApp(cfg) {
-  const [expressMod, nepheleMod, adapterMod, authMod] = await Promise.all([
-    import('express'),
-    import('nephele'),
-    import('@nephele/adapter-file-system'),
-    import('@nephele/authenticator-custom'),
-  ])
+  // 串行 import：DSH 0.3 注册同步 module hooks 后，并行动态 import 共享的 CJS
+  // 依赖（express 同时被本文件与 nephele 加载）会触发 Node 24 loader 内部断言；
+  // 串行加载后命中缓存，启动日志不再出现一次失败重试。
+  const expressMod = await import('express')
+  const nepheleMod = await import('nephele')
+  const adapterMod = await import('@nephele/adapter-file-system')
+  const authMod = await import('@nephele/authenticator-custom')
   const express = expressMod.default
   const nepheleServer = nepheleMod.default
   const FileSystemAdapter = adapterMod.default.Adapter || adapterMod.default
