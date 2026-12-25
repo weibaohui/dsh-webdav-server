@@ -119,6 +119,7 @@ MIT
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.2.1 | 0.3.0-rc.4 | 2026-12-25 修复 issue #3：消除启动瞬态绑定默认 `0.0.0.0:19087` 并采纳显式 token 且跨重启稳定（volatile 配置拆包 + reconcile 串行合并 + 兜底重读 settings + token 兜底不压制显式配置 + 卸载 disposed） |
 | 0.2.0 | 0.3.0-rc.4 | 当前版本（2026-12-25 实测）；适配 DSH 0.3 宿主鉴权契约：新宿主 `auth: 'required'` + owner peer，旧宿主保留 `requestRejection` 回退；进入插件 handler 后的鉴权拒绝返回非空 JSON（新宿主进入 handler 前的准入失败由宿主直接返回纯文本 401/403，不归插件控制）；`createWebdavApp` 改串行 import，消除 0.3.x 启动装配失败（fix #1） |
 | 0.1.4 | 0.1.7-rc.2 | 修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
 | 0.1.3 | 0.1.7-rc.2 | 已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
