@@ -3,9 +3,9 @@
 // token 跨重启稳定，未配置 token 时首次生成并持久化，reconcile 串行合并。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const plugin = (await import('../src/index.js')).default
 const engine = (await import('../src/server.js')).default
@@ -241,6 +241,214 @@ test('毒化配置（无 .get 的 {}）时等待 settings 就绪，不先绑默�
   }
 })
 
+test('毒化配置 + settings 晚到且无事件：1.5s 兜底先重读 settings，直接用最终配置', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
+  const host = makeHost()
+  const calls = []
+  host.state.describe = undefined
+  try {
+    await withStubbedEngine(async () => {
+      stubEngine(calls)
+      plugin.apply(host.ctx, {
+        enabled: {}, root: {}, host: {}, port: {}, token: {},
+        authMode: {}, readOnly: {}, followLinks: {},
+      })
+      await sleep(120)
+      // settings 就绪但不主动发 document-updated
+      host.state.describe = [{
+        ns: 'dsh-webdav-server',
+        value: {
+          enabled: true, root, host: '127.0.0.1', port: 19146, token: 'ready-token-46',
+          authMode: 'token', readOnly: false, followLinks: true,
+        },
+      }]
+      await waitFor(() => calls.length > 0, 2600)
+      await sleep(20)
+      assert.deepEqual(calls.map((c) => c.port), [19146], '1.5s 兜底必须先重读 liveSettings')
+      assert.equal(calls[0].token, 'ready-token-46')
+      assert.equal(host.updates.length, 0, '不得把显式 token 覆盖成新生成值')
+      assert.ok(!calls.some((c) => c.port === 19087))
+    })
+  } finally {
+    host.dispose()
+  }
+})
+
+test('设置页显式 token 覆盖 token 文件兜底：同进程立即重建生效，不被 memoryPatch 压住', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'dws-home-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = isolatedHome
+  mkdirSync(dirname(engine.tokenFile()), { recursive: true })
+  writeFileSync(engine.tokenFile(), 'file-token-old\n')
+  const host = makeHost()
+  const calls = []
+  const values = {
+    enabled: true, root, host: '127.0.0.1', port: 19147, token: '',
+    authMode: 'token', readOnly: false, followLinks: true,
+  }
+  host.state.describe = [{ ns: 'dsh-webdav-server', value: { ...values } }]
+  try {
+    await withStubbedEngine(async () => {
+      stubEngine(calls)
+      plugin.apply(host.ctx, fullConfig(root, values))
+      await waitFor(() => calls.length > 0)
+      await sleep(20)
+      assert.equal(calls[0].token, 'file-token-old', '未配置 token 时先采纳已有 token 文件')
+
+      // 用户在设置页显式改 token：settings 文档更新并触发 document-updated
+      host.state.describe[0].value.token = 'user-explicit-token'
+      host.emit('settings/document-updated', 'dsh-webdav-server')
+      await waitFor(() => calls.length > 1)
+      await sleep(20)
+      assert.deepEqual(calls.map((c) => c.token), ['file-token-old', 'user-explicit-token'])
+      const res = mockRes()
+      await host.routes[0].handler({ method: 'GET', url: '/dsh-webdav-server/api/status', headers: {} }, res)
+      assert.equal(JSON.parse(res.body).token, 'user-explicit-token')
+      assert.equal(host.updates.length, 0, '显式 token 不应被生成/写回覆盖')
+    })
+  } finally {
+    host.dispose()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
+})
+
+test('写回失败后内存兜底 token 不永久压制设置页显式 token', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'dws-home-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = isolatedHome
+  const host = makeHost()
+  const calls = []
+  const values = {
+    enabled: true, root, host: '127.0.0.1', port: 19150, token: '',
+    authMode: 'token', readOnly: false, followLinks: true,
+  }
+  host.state.describe = [{ ns: 'dsh-webdav-server', value: { ...values } }]
+  host.ctx.settings.update = async () => { throw new Error('settings 暂不可写') }
+  let generated = ''
+  try {
+    await withStubbedEngine(async () => {
+      stubEngine(calls)
+      plugin.apply(host.ctx, fullConfig(root, values))
+      await waitFor(() => calls.length > 0)
+      await sleep(20)
+      generated = calls[0].token
+      assert.ok(generated.length >= 16)
+      assert.equal(readFileSync(engine.tokenFile(), 'utf8').trim(), generated, 'settings 不可写时 token 落文件')
+
+      // 之后 settings 文档里出现显式 token（如用户在设置页直接保存成功）
+      host.ctx.settings.update = async (ns, patch) => { Object.assign(host.state.describe[0].value, patch) }
+      host.state.describe[0].value.token = 'user-explicit-token'
+      host.emit('settings/document-updated', 'dsh-webdav-server')
+      await waitFor(() => calls.length > 1)
+      await sleep(20)
+      assert.deepEqual(calls.map((c) => c.token), [generated, 'user-explicit-token'])
+    })
+  } finally {
+    host.dispose()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
+})
+
+test('token 写回挂起期间 document-updated 到达：只生成 1 个 token、只写回 1 次', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'dws-home-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = isolatedHome
+  const host = makeHost()
+  const calls = []
+  const values = {
+    enabled: true, root, host: '127.0.0.1', port: 19148, token: '',
+    authMode: 'token', readOnly: false, followLinks: true,
+  }
+  host.state.describe = [{ ns: 'dsh-webdav-server', value: { ...values } }]
+  const updates = []
+  let releaseUpdate
+  host.ctx.settings.update = async (ns, patch) => {
+    updates.push({ ns, patch })
+    if (updates.length === 1) {
+      host.emit('settings/document-updated', 'dsh-webdav-server')
+      await new Promise((resolve) => { releaseUpdate = resolve })
+      Object.assign(host.state.describe[0].value, patch)
+    }
+  }
+  try {
+    await withStubbedEngine(async () => {
+      stubEngine(calls)
+      plugin.apply(host.ctx, fullConfig(root, values))
+      await waitFor(() => typeof releaseUpdate === 'function')
+      await sleep(20)
+      releaseUpdate()
+      await waitFor(() => calls.length > 0)
+      await sleep(60)
+      assert.equal(updates.length, 1, '挂起期间的事件不得导致再次生成 token')
+      assert.equal(calls.length, 1, '同一 token 不应触发重复重建')
+      assert.equal(calls[0].token, updates[0].patch.token)
+    })
+  } finally {
+    host.dispose()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
+})
+
+test('毒化配置等待期间卸载：取消 1.5s 兜底定时器，不启动监听', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
+  const host = makeHost()
+  const calls = []
+  host.state.describe = undefined
+  try {
+    await withStubbedEngine(async () => {
+      stubEngine(calls)
+      plugin.apply(host.ctx, {
+        enabled: {}, root: {}, host: {}, port: {}, token: {},
+        authMode: {}, readOnly: {}, followLinks: {},
+      })
+      await sleep(30)
+      host.dispose()
+      await sleep(1650)
+      assert.deepEqual(calls, [], '卸载后兜底定时器不得再触发启动')
+    })
+  } finally {
+    host.dispose()
+  }
+})
+
+test('监听启动在途时卸载：迟到的 server 立即关闭，不再保留旧实例', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
+  const host = makeHost()
+  const values = {
+    enabled: true, root, host: '127.0.0.1', port: 19149, token: 'tk',
+    authMode: 'token', readOnly: false, followLinks: true,
+  }
+  host.state.describe = [{ ns: 'dsh-webdav-server', value: { ...values } }]
+  let releaseStart
+  let closed = 0
+  try {
+    await withStubbedEngine(async () => {
+      engine.createWebdavApp = async (cfg) => ({ app: { cfg } })
+      engine.startListener = async () => {
+        await new Promise((resolve) => { releaseStart = resolve })
+        return { close(cb) { closed += 1; if (cb) cb() } }
+      }
+      plugin.apply(host.ctx, fullConfig(root, values))
+      await waitFor(() => typeof releaseStart === 'function')
+      host.dispose()
+      releaseStart()
+      await sleep(40)
+      assert.equal(closed, 1, '卸载后迟到的 listener 必须被关闭')
+      const res = mockRes()
+      await host.routes[0].handler({ method: 'GET', url: '/dsh-webdav-server/api/status', headers: {} }, res)
+      assert.equal(JSON.parse(res.body).running, false)
+    })
+  } finally {
+    host.dispose()
+  }
+})
+
 test('reconcile 串行合并：并发配置变更不重叠监听，只按最新配置重建一次', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dws-timing-'))
   const host = makeHost()
@@ -345,4 +553,10 @@ test('volatile 引用拆包工具：isVolatileRef / unrefConfigValue / saneConfi
     junk: 'x',
   })
   assert.deepEqual(sane, { enabled: true, port: 19143, token: 'tk' })
+  const throwingRef = { get() { throw new Error('boom') }, [VOLATILE_WRITE]: () => {} }
+  assert.equal(unrefConfigValue(throwingRef), undefined)
+  assert.deepEqual(
+    saneConfigValues({ port: '19143', token: volatileRef('tk'), host: throwingRef }),
+    { port: 19143, token: 'tk' },
+  )
 })

@@ -166,7 +166,11 @@ function isVolatileRef(value) {
 }
 
 function unrefConfigValue(value) {
-  return isVolatileRef(value) ? value.get() : value
+  try {
+    return isVolatileRef(value) ? value.get() : value
+  } catch {
+    return undefined
+  }
 }
 
 // 只收与 DEFAULTS 同类型的字段：拆引用后的最终配置与旧宿主明文配置都原样
@@ -177,7 +181,11 @@ function saneConfigValues(raw) {
   for (const [key, rawValue] of Object.entries(raw)) {
     const def = engine.DEFAULTS[key]
     if (def === undefined) continue
-    const value = unrefConfigValue(rawValue)
+    let value = unrefConfigValue(rawValue)
+    if (typeof def === 'number' && typeof value === 'string' && value.trim() !== '') {
+      const n = Number(value)
+      if (Number.isFinite(n)) value = n
+    }
     if (typeof value !== typeof def) continue
     if (typeof value === 'number' && !Number.isFinite(value)) continue
     out[key] = value
@@ -210,6 +218,7 @@ module.exports = {
     let liveSettings = {} // 0.1.7：settings 文档里的实时 volatile 值（事件驱动刷新）
     let memoryPatch = {} // settings 写回失败时的进程内兜底
     let tokenFileCache = null
+    let disposed = false
 
     const state = { server: null, fingerprint: '', error: null }
 
@@ -272,6 +281,12 @@ module.exports = {
       return engine.normalizeConfig({ ...base, ...liveSettings, ...memoryPatch })
     }
 
+    /** 写回成功：settings 文档成为权威来源，立刻同步到 liveSettings 并撤掉本次兜底。 */
+    function adoptPersistedPatch(patch) {
+      liveSettings = { ...liveSettings, ...patch }
+      for (const key of Object.keys(patch)) delete memoryPatch[key]
+    }
+
     /** 令牌落盘兜底：settings 服务缺席时写 token 文件（重启仍可挂载）。 */
     function readTokenFile() {
       if (tokenFileCache !== null) return tokenFileCache
@@ -296,11 +311,18 @@ module.exports = {
     /** 确保令牌存在：settings → token 文件（已有的先采纳，别覆盖）→ 自动生成。 */
     async function ensureToken(cfg) {
       if (cfg.token) return
+      // settings 可能刚就绪但 document-updated 尚未到达：先重读一次，避免把
+      // 显式配置的 token 当成空值再生成一个新 token 写回覆盖。
+      const fresh = readLiveSettings()
+      if (fresh && typeof fresh.token === 'string' && fresh.token) {
+        liveSettings = { ...liveSettings, ...fresh }
+        cfg.token = fresh.token
+        return
+      }
       // token 文件里已有值必须采纳：否则每次重启都会重新生成，
       // 已挂载的客户端（记着旧令牌）全部静默掉线
       const fromFile = readTokenFile()
       if (fromFile) {
-        memoryPatch.token = fromFile
         cfg.token = fromFile
         return
       }
@@ -308,9 +330,11 @@ module.exports = {
       // 本进程内先记住生成值，避免 settings 更新回执（document-updated）到达前
       // 下一次 reconcile 又看到空 token 再生成一个。
       memoryPatch = { ...memoryPatch, token }
+      let persisted = false
       if (ctx.settings && typeof ctx.settings.update === 'function') {
         try {
           await ctx.settings.update(SETTINGS_NS, { token })
+          persisted = true
         } catch (e) {
           logger.warn(`dsh-webdav-server: 令牌写入 settings 失败，退回文件: ${(e && e.message) || e}`)
           writeTokenFile(token)
@@ -318,6 +342,9 @@ module.exports = {
       } else {
         writeTokenFile(token)
       }
+      // 写回成功后不再用 memoryPatch 压住 settings：否则用户之后在设置页改的
+      // 显式 token 会被这个兜底值盖住，直到重启才生效。
+      if (persisted) adoptPersistedPatch({ token })
       cfg.token = token
     }
 
@@ -326,6 +353,7 @@ module.exports = {
       if (ctx.settings && typeof ctx.settings.update === 'function') {
         try {
           await ctx.settings.update(SETTINGS_NS, { token })
+          adoptPersistedPatch({ token })
         } catch (e) {
           logger.warn(`dsh-webdav-server: 令牌写入 settings 失败，退回文件: ${(e && e.message) || e}`)
           writeTokenFile(token)
@@ -368,6 +396,7 @@ module.exports = {
 
     /** 串行化 + 合并 reconcile：同一时刻只跑一次，期间到来多次请求只补跑一次最新配置。 */
     function requestReconcile() {
+      if (disposed) return Promise.resolve(status())
       if (reconcileRunning) {
         reconcilePending = true
         return reconcileRunning
@@ -376,8 +405,9 @@ module.exports = {
         try {
           do {
             reconcilePending = false
+            if (disposed) break
             await reconcile()
-          } while (reconcilePending)
+          } while (reconcilePending && !disposed)
         } catch (e) {
           logger.error(`dsh-webdav-server: reconcile: ${(e && e.message) || e}`)
         } finally {
@@ -389,8 +419,10 @@ module.exports = {
 
     /** 配置协调器：指纹变化才重建；enabled=false 或配置非法则停机。 */
     async function reconcile() {
+      if (disposed) return status()
       const cfg = effective()
       await ensureToken(cfg)
+      if (disposed) return status()
       const token = cfg.token || readTokenFile()
       if (token !== cfg.token) cfg.token = token
       const fp = engine.serverFingerprint(cfg)
@@ -431,6 +463,12 @@ module.exports = {
       try {
         const { app } = await engine.createWebdavApp({ ...cfg, root, verify: makeVerify(cfg) })
         state.server = await engine.startListener(app, cfg)
+        // 卸载发生在创建/监听在途期间：清理函数当时还没拿到 listener，立即关掉。
+        if (disposed) {
+          await engine.closeServer(state.server).catch(() => {})
+          state.server = null
+          return status()
+        }
         state.error = null
         logger.info(
           `dsh-webdav-server: WebDAV http://${cfg.host}:${cfg.port}/ root=${root}` +
@@ -460,6 +498,8 @@ module.exports = {
           const off = ctx.on('settings/document-updated', (ns) => {
             if (ns !== SETTINGS_NS) return
             liveSettings = readLiveSettings()
+            // 文档里已有显式 token：撤掉旧的兜底覆盖（设置页改 token 立即生效）
+            if (liveSettings && typeof liveSettings.token === 'string' && liveSettings.token) delete memoryPatch.token
             if (initialReconcileTimer) { clearTimeout(initialReconcileTimer); initialReconcileTimer = null }
             requestReconcile()
           })
@@ -474,6 +514,7 @@ module.exports = {
       } else {
         initialReconcileTimer = setTimeout(() => {
           initialReconcileTimer = null
+          liveSettings = readLiveSettings()
           requestReconcile()
         }, 1500)
         if (initialReconcileTimer.unref) initialReconcileTimer.unref()
@@ -555,6 +596,7 @@ module.exports = {
                 if (ctx.settings && typeof ctx.settings.update === 'function') {
                   try {
                     await ctx.settings.update(SETTINGS_NS, patch)
+                    adoptPersistedPatch(patch)
                   } catch (e) {
                     logger.warn(`dsh-webdav-server: settings update 失败（仅本次进程生效）: ${(e && e.message) || e}`)
                   }
@@ -580,6 +622,7 @@ module.exports = {
         requestReconcile()
       }, 3000)
       return () => {
+        disposed = true
         clearInterval(timer)
         if (initialReconcileTimer) { clearTimeout(initialReconcileTimer); initialReconcileTimer = null }
         engine.closeServer(state.server).catch(() => {})
